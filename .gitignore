@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+*.pyc
+.env
+output_*.wav
+.claude/settings.local.json
