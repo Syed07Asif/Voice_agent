@@ -158,7 +158,12 @@ function playAudioChunk(arrayBuffer) {
 
 function handleJsonMessage(msg) {
   if (msg.type === 'status') {
-    setStatus('Listening', 'live');
+    if (msg.text === 'connected') {
+      setStatus('Listening', 'live');
+    } else if (msg.text && msg.text.startsWith('reconnecting')) {
+      setStatus(msg.text, 'error');
+      addBubble('system', 'Connection interrupted, reconnecting...');
+    }
   } else if (msg.type === 'partial') {
     partialLine.textContent = msg.text;
   } else if (msg.type === 'transcript' && msg.role === 'user') {

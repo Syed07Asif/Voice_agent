@@ -11,8 +11,12 @@ Two ways to run it:
   reconnect-with-backoff if the STT/TTS connection drops.
 - **`web_server.py` + `index.html`** - browser version (FastAPI + WebSocket),
   Start/End Call buttons like a phone call, live transcript + latency
-  metrics + tracked context shown on screen. Currently missing barge-in and
-  connection reconnect (CLI-only for now, being ported next).
+  metrics + tracked context shown on screen. Has Deepgram reconnect-with-
+  backoff (ported from the CLI). Does NOT have barge-in - an earlier attempt
+  had a real bug (an unbounded wait for a TTS confirmation message could
+  hang the whole STT loop) and was removed rather than patched. It
+  processes one turn at a time: if you talk while the agent is still
+  speaking, it finishes speaking before it looks at what you said next.
 
 ## Setup
 

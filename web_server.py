@@ -1,24 +1,31 @@
 """
-Web UI, Step 1: FastAPI server for the voice agent - base pipeline.
+Web UI: FastAPI server for the voice agent - base pipeline + reconnect.
 
 Same pipeline as orchestrator.py (Flux STT -> Groq LLM -> Aura-2 TTS,
-logistics persona, context tracking, Groq retry/backoff) but audio comes
-from/to a browser tab over a WebSocket instead of your PC's mic/speakers via
-sounddevice. Each browser "Start Call" opens a fresh call (its own Flux/
-Aura-2 connections, its own conversation history/context) - like a real
-phone call starting and ending - rather than one long-running process.
+logistics persona, context tracking) but audio comes from/to a browser tab
+over a WebSocket instead of your PC's mic/speakers via sounddevice. Each
+browser "Start Call" opens a fresh call (its own Flux/Aura-2 connections,
+its own conversation history/context) - like a real phone call starting and
+ending - rather than one long-running process.
 
-State here is per-WebSocket-connection (local variables inside ws_endpoint),
-not module-level globals like orchestrator.py uses - that's the one thing
-that HAD to change, not just "ported": a server can have multiple browser
-tabs connect, each needs its own isolated call state.
+State here is per-WebSocket-connection (local variables/closures inside
+ws_endpoint), not module-level globals like orchestrator.py uses - a server
+can have multiple browser tabs connect, each needs its own isolated call
+state.
 
-NOT YET PORTED from orchestrator.py: barge-in/interruption, and Deepgram
-websocket reconnect-with-backoff. This version processes one turn at a time
-(if you start talking while the agent is still speaking, it finishes first)
-and a dropped Deepgram connection just ends the call with an error message
-rather than reconnecting. Both are the next step once this base pipeline -
-the actually-new part, browser audio in/out - is validated.
+Reconnect: only the Deepgram STT/TTS connections are retried with backoff -
+the browser's WebSocket to *this* server stays open the whole time, so a
+Deepgram blip doesn't visibly end the call. Losing the browser connection
+itself (user clicks End Call, or their network drops) ends the call outright
+- there's no "reconnect the browser" case, same as hanging up a phone call.
+
+NOT included: barge-in. An earlier version added it (interrupt on Flux's
+StartOfTurn, clear Aura-2's buffer, wait for its "Cleared" confirmation) but
+had a real bug - that wait had no timeout, and if Aura-2 never sent back a
+"Cleared" confirmation (e.g. a turn cancelled before it ever sent Aura-2
+anything to clear), the wait hung forever *inside the main Flux receive
+loop*, freezing STT processing for the rest of the call. Removed rather than
+patched, at the user's request - this version processes one turn at a time.
 
 Setup:
     pip install -r requirements.txt
@@ -44,6 +51,7 @@ from groq import (
     InternalServerError,
     RateLimitError,
 )
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 load_dotenv()
 
@@ -55,6 +63,9 @@ TTS_SAMPLE_RATE = 24000
 LLM_MODEL = "llama-3.3-70b-versatile"
 EXTRACT_MODEL = "llama-3.1-8b-instant"
 MAX_HISTORY_MESSAGES = 12
+MAX_RECONNECT_ATTEMPTS = 5
+RECONNECT_BASE_DELAY = 1.0
+SESSION_HEALTHY_AFTER = 60
 
 FLUX_URL = (
     "wss://api.deepgram.com/v2/listen"
@@ -234,6 +245,69 @@ async def handle_turn(transcript, history, call_context, tts_ws, groq_client, se
     asyncio.create_task(extract_slots(transcript, full_reply, call_context, groq_client, send_event))
 
 
+async def run_call(websocket: WebSocket, groq_client, history: list, call_context: dict,
+                    send_event, send_audio):
+    """One Deepgram (STT+TTS) connection lifetime for this call. Raises on
+    connection loss/fatal error so the caller can reconnect - the browser's
+    WebSocket (passed in, not opened here) is untouched across reconnects.
+
+    Processes one turn at a time (no barge-in) - if you start talking while
+    the agent is still speaking, it finishes speaking before it looks at
+    what you said next."""
+    attempt = 0
+    while True:
+        session_start = time.time()
+        try:
+            async with websockets.connect(
+                FLUX_URL, additional_headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"}
+            ) as stt_ws, websockets.connect(
+                TTS_URL, additional_headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"}
+            ) as tts_ws:
+
+                await send_event({"type": "status", "text": "connected"})
+
+                async def browser_to_flux():
+                    while True:
+                        data = await websocket.receive_bytes()
+                        await stt_ws.send(data)
+
+                async def flux_loop():
+                    async for message in stt_ws:
+                        msg = json.loads(message)
+                        if msg.get("type") != "TurnInfo":
+                            continue
+                        event = msg.get("event")
+                        transcript = msg.get("transcript", "")
+
+                        if event == "Update" and transcript.strip():
+                            await send_event({"type": "partial", "text": transcript})
+                        elif event == "EndOfTurn" and transcript.strip():
+                            await handle_turn(
+                                transcript.strip(), history, call_context, tts_ws,
+                                groq_client, send_event, send_audio,
+                            )
+
+                await asyncio.gather(browser_to_flux(), flux_loop())
+                return
+
+        except InvalidStatus as e:
+            raise RuntimeError(f"Deepgram rejected the connection: {e!r}") from e
+        except (ConnectionClosed, OSError, asyncio.TimeoutError) as e:
+            if time.time() - session_start > SESSION_HEALTHY_AFTER:
+                attempt = 0
+            attempt += 1
+            if attempt > MAX_RECONNECT_ATTEMPTS:
+                raise RuntimeError(
+                    f"Giving up after {MAX_RECONNECT_ATTEMPTS} reconnect attempts: {e!r}"
+                ) from e
+            delay = min(RECONNECT_BASE_DELAY * (2 ** (attempt - 1)), 30)
+            await send_event({
+                "type": "status",
+                "text": f"reconnecting (attempt {attempt}/{MAX_RECONNECT_ATTEMPTS})",
+            })
+            await asyncio.sleep(delay)
+
+
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
     await websocket.accept()
@@ -257,36 +331,7 @@ async def ws_endpoint(websocket: WebSocket):
     }
 
     try:
-        async with websockets.connect(
-            FLUX_URL, additional_headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"}
-        ) as stt_ws, websockets.connect(
-            TTS_URL, additional_headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"}
-        ) as tts_ws:
-
-            await send_event({"type": "status", "text": "connected"})
-
-            async def browser_to_flux():
-                while True:
-                    data = await websocket.receive_bytes()
-                    await stt_ws.send(data)
-
-            async def flux_loop():
-                async for message in stt_ws:
-                    msg = json.loads(message)
-                    if msg.get("type") != "TurnInfo":
-                        continue
-                    event = msg.get("event")
-                    transcript = msg.get("transcript", "")
-                    if event == "Update" and transcript.strip():
-                        await send_event({"type": "partial", "text": transcript})
-                    elif event == "EndOfTurn" and transcript.strip():
-                        await handle_turn(
-                            transcript.strip(), history, call_context, tts_ws,
-                            groq_client, send_event, send_audio,
-                        )
-
-            await asyncio.gather(browser_to_flux(), flux_loop())
-
+        await run_call(websocket, groq_client, history, call_context, send_event, send_audio)
     except WebSocketDisconnect:
         pass
     except Exception as e:
