@@ -1,12 +1,18 @@
-# Step 1: Component tests
+# English voice agent - logistics customer support
 
-English-only real-time voice agent. Stack: Deepgram Flux (STT) + Groq (LLM)
-+ Deepgram Aura-2 (TTS), all streamed over WebSockets, target <2s end-to-end
-latency.
+Real-time voice agent: Deepgram Flux (STT) + Groq (LLM) + Deepgram Aura-2 (TTS),
+all streamed over WebSockets, targeting <2s end-to-end latency. Persona is
+logistics customer support with background tracking of order number/issue
+across the call (no real backend - it never invents fake tracking data).
 
-Before we build the real-time orchestrator, run each piece on its own and
-write down the numbers. This tells us where your actual bottleneck is going
-to be, on your network, with your voice - not generic benchmarks.
+Two ways to run it:
+- **`orchestrator.py`** - CLI version, talks through your PC's mic/speakers.
+  Full-duplex with barge-in (interrupt the agent mid-sentence), and
+  reconnect-with-backoff if the STT/TTS connection drops.
+- **`web_server.py` + `index.html`** - browser version (FastAPI + WebSocket),
+  Start/End Call buttons like a phone call, live transcript + latency
+  metrics + tracked context shown on screen. Currently missing barge-in and
+  connection reconnect (CLI-only for now, being ported next).
 
 ## Setup
 
@@ -22,30 +28,34 @@ Get keys from:
 - Deepgram: console.deepgram.com (starts with $200 free credit, no card) - covers both STT (Flux) and TTS (Aura-2)
 - Groq: console.groq.com/keys (free, no card)
 
-## Run each test
+## Run it
 
+CLI (needs headphones - no acoustic echo cancellation):
+```bash
+python orchestrator.py
+```
+
+Web UI:
+```bash
+uvicorn web_server:app --reload
+```
+Then open http://127.0.0.1:8000 in your browser and click Start Conversation.
+
+## Component tests
+
+Standalone scripts for testing/benchmarking each piece in isolation:
 ```bash
 python test_stt_deepgram.py     # speak into your mic, watch latency after each turn
 python test_llm_groq.py         # watch time-to-first-token for a few sample prompts
 python test_tts_deepgram.py     # generates output_0.wav, output_1.wav, output_2.wav - listen to them
 ```
 
-## What to record
+## Known limitations
 
-| Component | Metric | Your number |
-|---|---|---|
-| STT | Latency from speech-end to final transcript (Flux `EndOfTurn`) | |
-| STT | Transcription accuracy on your accent/vocabulary | |
-| LLM | Time-to-first-token, `llama-3.1-8b-instant` | |
-| LLM | Time-to-first-token, `llama-3.3-70b-versatile` | |
-| TTS | Time-to-first-audio-byte | |
-| TTS | Voice naturalness (listen to the output_*.wav files) | |
-
-Once you've got these three numbers and are happy with STT/TTS accuracy,
-come back and we'll build Step 2: the orchestrator that streams all three
-together with sentence-by-sentence TTS so total latency stays under 2s
-instead of these numbers just adding up sequentially.
-
-`server.py` currently holds an older push-to-talk prototype from before this
-stack decision (Sarvam TTS, prerecorded STT) - it'll be rewritten in Step 2
-against the components above, not the free-standing test scripts.
+- Deepgram's free tier is a $200 signup credit, not perpetual - it'll start
+  costing money once that's used up. Groq's free tier is rate-limited but
+  ongoing.
+- The LLM (Groq/Llama) has no live internet access - it can be wrong or
+  outdated on current events/facts. It reliably knows the actual current
+  date (a Llama chat-template quirk), but nothing beyond that.
+- English only.

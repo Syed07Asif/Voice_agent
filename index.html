@@ -1,0 +1,276 @@
+<title>Logistics Support Voice Agent</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, Segoe UI, sans-serif;
+    background: #111418;
+    color: #e6e8eb;
+    margin: 0;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 20px;
+  }
+  h1 { font-size: 18px; font-weight: 600; color: #9aa4b2; margin: 0; }
+
+  .status {
+    font-size: 14px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: #1c2128;
+    color: #9aa4b2;
+  }
+  .status.live { background: #123a24; color: #4ade80; }
+  .status.error { background: #3a1212; color: #f87171; }
+
+  .call-controls { display: flex; gap: 12px; }
+  button {
+    font-size: 15px;
+    font-weight: 600;
+    padding: 12px 28px;
+    border-radius: 999px;
+    border: none;
+    cursor: pointer;
+  }
+  #startBtn { background: #16a34a; color: white; }
+  #startBtn:disabled { background: #1c2128; color: #555; cursor: not-allowed; }
+  #endBtn { background: #dc2626; color: white; }
+  #endBtn:disabled { background: #1c2128; color: #555; cursor: not-allowed; }
+
+  .panels {
+    display: flex;
+    gap: 16px;
+    width: 100%;
+    max-width: 900px;
+  }
+  .panel {
+    background: #1a1e24;
+    border: 1px solid #2a2f38;
+    border-radius: 12px;
+    padding: 16px;
+    flex: 1;
+    min-height: 320px;
+    max-height: 460px;
+    overflow-y: auto;
+  }
+  .panel h2 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #6b7280;
+    margin: 0 0 12px 0;
+  }
+
+  .bubble { margin-bottom: 10px; padding: 8px 12px; border-radius: 10px; font-size: 14px; line-height: 1.4; }
+  .bubble.user { background: #1f2937; margin-left: 24px; }
+  .bubble.agent { background: #123a24; margin-right: 24px; }
+  .bubble.system { color: #6b7280; font-style: italic; font-size: 12px; }
+  .partial { color: #6b7280; font-style: italic; font-size: 13px; margin-top: 4px; }
+
+  .metric-row { display: flex; justify-content: space-between; font-size: 13px; padding: 6px 0; border-bottom: 1px solid #2a2f38; }
+  .metric-row span:last-child { color: #4ade80; font-family: monospace; }
+  .context-empty { color: #6b7280; font-size: 13px; }
+</style>
+
+<h1>Logistics Support Voice Agent</h1>
+<div id="status" class="status">Idle</div>
+
+<div class="call-controls">
+  <button id="startBtn">Start Conversation</button>
+  <button id="endBtn" disabled>End Conversation</button>
+</div>
+
+<div class="panels">
+  <div class="panel" id="transcriptPanel">
+    <h2>Transcript</h2>
+    <div id="transcriptBody"></div>
+    <div id="partialLine" class="partial"></div>
+  </div>
+  <div class="panel" id="metricsPanel">
+    <h2>Metrics</h2>
+    <div class="metric-row"><span>LLM time-to-first-token</span><span id="mLlmTtft">-</span></div>
+    <div class="metric-row"><span>TTS time-to-first-byte</span><span id="mTtsTtfb">-</span></div>
+    <div class="metric-row"><span>Last turn total</span><span id="mTurnTotal">-</span></div>
+    <h2 style="margin-top:20px">Call context</h2>
+    <div id="contextBody" class="context-empty">Nothing tracked yet.</div>
+  </div>
+</div>
+
+<script>
+const MIC_SAMPLE_RATE = 16000;
+const TTS_SAMPLE_RATE = 24000;
+
+let ws = null;
+let audioContext = null;
+let mediaStream = null;
+let micSource = null;
+let micProcessor = null;
+let nextPlayTime = 0;
+let currentAgentBubble = null;
+
+const startBtn = document.getElementById('startBtn');
+const endBtn = document.getElementById('endBtn');
+const statusEl = document.getElementById('status');
+const transcriptBody = document.getElementById('transcriptBody');
+const partialLine = document.getElementById('partialLine');
+const contextBody = document.getElementById('contextBody');
+
+function setStatus(text, cls) {
+  statusEl.textContent = text;
+  statusEl.className = 'status' + (cls ? ' ' + cls : '');
+}
+
+function addBubble(role, text) {
+  const div = document.createElement('div');
+  div.className = 'bubble ' + role;
+  div.textContent = (role === 'user' ? 'You: ' : role === 'agent' ? 'Agent: ' : '') + text;
+  transcriptBody.appendChild(div);
+  transcriptBody.parentElement.scrollTop = transcriptBody.parentElement.scrollHeight;
+  return div;
+}
+
+function floatTo16BitPCM(float32) {
+  const int16 = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return int16;
+}
+
+function playAudioChunk(arrayBuffer) {
+  const int16 = new Int16Array(arrayBuffer);
+  const float32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+
+  const buffer = audioContext.createBuffer(1, float32.length, TTS_SAMPLE_RATE);
+  buffer.copyToChannel(float32, 0);
+
+  const source = audioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(audioContext.destination);
+
+  const startAt = Math.max(nextPlayTime, audioContext.currentTime);
+  source.start(startAt);
+  nextPlayTime = startAt + buffer.duration;
+}
+
+function handleJsonMessage(msg) {
+  if (msg.type === 'status') {
+    setStatus('Listening', 'live');
+  } else if (msg.type === 'partial') {
+    partialLine.textContent = msg.text;
+  } else if (msg.type === 'transcript' && msg.role === 'user') {
+    partialLine.textContent = '';
+    addBubble('user', msg.text);
+    currentAgentBubble = null;
+  } else if (msg.type === 'reply_sentence') {
+    if (!currentAgentBubble) {
+      currentAgentBubble = addBubble('agent', msg.text);
+    } else {
+      currentAgentBubble.textContent += ' ' + msg.text;
+    }
+    transcriptBody.parentElement.scrollTop = transcriptBody.parentElement.scrollHeight;
+  } else if (msg.type === 'metrics') {
+    if ('llm_ttft' in msg) document.getElementById('mLlmTtft').textContent = msg.llm_ttft + 's';
+    if ('tts_ttfb' in msg) document.getElementById('mTtsTtfb').textContent = msg.tts_ttfb + 's';
+    if ('turn_total' in msg) document.getElementById('mTurnTotal').textContent = msg.turn_total + 's';
+  } else if (msg.type === 'context') {
+    const d = msg.data;
+    const parts = [];
+    if (d.order_number) parts.push('Order: ' + d.order_number);
+    if (d.customer_name) parts.push('Name: ' + d.customer_name);
+    if (d.issue) parts.push('Issue: ' + d.issue);
+    parts.push('Resolved: ' + (d.resolved ? 'yes' : 'no'));
+    contextBody.innerHTML = '';
+    contextBody.className = '';
+    parts.forEach(p => {
+      const row = document.createElement('div');
+      row.className = 'metric-row';
+      row.textContent = p;
+      contextBody.appendChild(row);
+    });
+  } else if (msg.type === 'error') {
+    setStatus('Error: ' + msg.text, 'error');
+    addBubble('system', 'Error: ' + msg.text);
+    endCall();
+  }
+}
+
+async function startCall() {
+  startBtn.disabled = true;
+  setStatus('Connecting...');
+  transcriptBody.innerHTML = '';
+  partialLine.textContent = '';
+  contextBody.innerHTML = 'Nothing tracked yet.';
+  contextBody.className = 'context-empty';
+  document.getElementById('mLlmTtft').textContent = '-';
+  document.getElementById('mTtsTtfb').textContent = '-';
+  document.getElementById('mTurnTotal').textContent = '-';
+  currentAgentBubble = null;
+  nextPlayTime = 0;
+
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+  } catch (e) {
+    setStatus('Mic permission denied', 'error');
+    startBtn.disabled = false;
+    return;
+  }
+
+  audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: MIC_SAMPLE_RATE });
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(proto + '://' + location.host + '/ws');
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    micSource = audioContext.createMediaStreamSource(mediaStream);
+    micProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+    micProcessor.onaudioprocess = (e) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const pcm = floatTo16BitPCM(e.inputBuffer.getChannelData(0));
+      ws.send(pcm.buffer);
+    };
+    const silentGain = audioContext.createGain();
+    silentGain.gain.value = 0;
+    micSource.connect(micProcessor);
+    micProcessor.connect(silentGain);
+    silentGain.connect(audioContext.destination);
+
+    endBtn.disabled = false;
+  };
+
+  ws.onmessage = (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      playAudioChunk(event.data);
+    } else {
+      handleJsonMessage(JSON.parse(event.data));
+    }
+  };
+
+  ws.onclose = () => endCall();
+  ws.onerror = () => setStatus('Connection error', 'error');
+}
+
+function endCall() {
+  if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
+  if (micProcessor) micProcessor.disconnect();
+  if (micSource) micSource.disconnect();
+  if (ws) { ws.onclose = null; ws.close(); }
+  if (audioContext) audioContext.close();
+
+  ws = null; audioContext = null; mediaStream = null; micSource = null; micProcessor = null;
+
+  startBtn.disabled = false;
+  endBtn.disabled = true;
+  setStatus('Idle');
+  partialLine.textContent = '';
+}
+
+startBtn.addEventListener('click', startCall);
+endBtn.addEventListener('click', endCall);
+</script>

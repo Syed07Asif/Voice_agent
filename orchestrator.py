@@ -1,18 +1,22 @@
 """
-Step 4: Logistics customer support voice agent (English only), CLI version.
+Step 5: Robustness (English only), CLI version.
 
-Builds on Step 3 (full-duplex + barge-in) with a task-oriented persona:
-- SYSTEM_PROMPT_TEMPLATE scripts a light flow (get order number -> get issue
-  -> acknowledge + next step -> anything else) instead of open-ended chat.
-- The model is explicitly told not to invent tracking statuses/locations/
-  dates, since there's no real backend behind this (by design - roleplay
-  only, no mock data lookup).
-- call_context (order_number, customer_name, issue, resolved) is tracked
-  separately from the raw message history, via a small background
-  extraction call (EXTRACT_MODEL, cheap/fast) that runs after each turn's
-  reply is already playing - so it doesn't add to perceived latency, and
-  these key facts survive even once MAX_HISTORY_MESSAGES trims older raw
-  turns out of context.
+Builds on Step 4 (logistics persona + context tracking) with failure handling
+so the session survives things that will genuinely happen in real usage:
+- STT/TTS websocket drops (network blip, server restart) -> the whole
+  session (both sockets) is torn down and reconnected with exponential
+  backoff, while history/call_context are preserved across the reconnect so
+  the conversation picks up where it left off.
+- Groq rate limits / timeouts / transient 5xx -> retried once with a short
+  backoff; if it still fails, the agent speaks a short apology instead of
+  crashing, and the turn is skipped rather than losing the whole call.
+- Auth errors (bad API key) and "still failing after N reconnect attempts"
+  are treated as fatal - retrying those forever would just spam the API - so
+  they exit with a clear message instead of retrying silently forever.
+
+A background watchdog task notices when a turn's own asyncio task fails
+(e.g. Aura-2 drops mid-sentence) even though that task isn't awaited inline,
+and surfaces it so the reconnect logic above actually triggers.
 
 REQUIRES HEADPHONES. There is no acoustic echo cancellation here. Without
 headphones, the agent's own voice leaks from your speakers into your mic,
@@ -39,7 +43,15 @@ from collections import deque
 import sounddevice as sd
 import websockets
 from dotenv import load_dotenv
-from groq import AsyncGroq
+from groq import (
+    AsyncGroq,
+    APIConnectionError,
+    APITimeoutError,
+    AuthenticationError,
+    InternalServerError,
+    RateLimitError,
+)
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 load_dotenv()
 
@@ -52,6 +64,9 @@ MIC_BLOCKSIZE = 4000  # ~0.25s chunks at 16kHz
 OUTPUT_BLOCKSIZE = 1200  # 50ms at 24kHz - upper bound on barge-in reaction time
 LLM_MODEL = "llama-3.3-70b-versatile"
 MAX_HISTORY_MESSAGES = 12  # keep last N messages so growing context doesn't slow TTFT
+MAX_RECONNECT_ATTEMPTS = 5  # consecutive failures before giving up entirely
+RECONNECT_BASE_DELAY = 1.0  # seconds; doubles each attempt, capped at 30s
+SESSION_HEALTHY_AFTER = 60  # seconds of clean operation before resetting the attempt counter
 
 FLUX_URL = (
     "wss://api.deepgram.com/v2/listen"
@@ -145,6 +160,34 @@ def output_callback(outdata, frames, time_info, status):
     outdata[:] = bytes(result)
 
 
+def drain_queue(q: "queue.Queue"):
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+
+
+async def groq_completion_with_retry(groq_client, **kwargs):
+    """One retry with a short backoff for transient Groq errors. Auth errors
+    and anything else are not retried - they won't fix themselves."""
+    try:
+        return await groq_client.chat.completions.create(**kwargs)
+    except RateLimitError as e:
+        delay = 2.0
+        try:
+            delay = float(e.response.headers.get("retry-after", delay))
+        except Exception:
+            pass
+        print(f"\n  [Groq rate limited - retrying in {delay:.1f}s]")
+        await asyncio.sleep(delay)
+        return await groq_client.chat.completions.create(**kwargs)
+    except (APIConnectionError, APITimeoutError, InternalServerError) as e:
+        print(f"\n  [Groq transient error ({e!r}) - retrying once]")
+        await asyncio.sleep(1.0)
+        return await groq_client.chat.completions.create(**kwargs)
+
+
 async def mic_sender(stt_ws):
     loop = asyncio.get_running_loop()
     while True:
@@ -200,7 +243,8 @@ async def extract_slots(transcript: str, reply: str, call_context: dict, groq_cl
         prev_json=json.dumps(call_context), transcript=transcript, reply=reply
     )
     try:
-        completion = await groq_client.chat.completions.create(
+        completion = await groq_completion_with_retry(
+            groq_client,
             model=EXTRACT_MODEL,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=150,
@@ -230,13 +274,20 @@ async def handle_turn(transcript: str, history: list, call_context: dict, tts_ws
     messages = [{"role": "system", "content": system_prompt}] + history[-MAX_HISTORY_MESSAGES:]
 
     t_start = time.time()
-    stream = await groq_client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=messages,
-        stream=True,
-        max_tokens=150,
-        temperature=0.7,
-    )
+
+    try:
+        stream = await groq_completion_with_retry(
+            groq_client,
+            model=LLM_MODEL,
+            messages=messages,
+            stream=True,
+            max_tokens=150,
+            temperature=0.7,
+        )
+    except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as e:
+        print(f"\n  [LLM still failing after retry ({e!r}) - apologizing and skipping turn]")
+        await speak_sentence(tts_ws, "Sorry, I'm having trouble right now, could you say that again?")
+        return
 
     buffer = ""
     full_reply = ""
@@ -343,15 +394,28 @@ async def stt_receiver(stt_ws, tts_ws, groq_client, history: list, call_context:
             )
 
 
-async def main():
-    groq_client = AsyncGroq(api_key=GROQ_API_KEY)
-    history: list = []
-    call_context = {
-        "order_number": None,
-        "customer_name": None,
-        "issue": None,
-        "resolved": False,
-    }
+async def turn_task_watchdog():
+    """handle_turn runs as a fire-and-forget task (asyncio.create_task in
+    stt_receiver) so a barge-in can interrupt it without blocking the STT
+    event loop. That means a failure in it (e.g. Aura-2 dropping mid-sentence)
+    would otherwise just sit on the Task object unnoticed. This polls for
+    that and re-raises it into the main gather so the reconnect logic in
+    run_forever actually sees it."""
+    while True:
+        await asyncio.sleep(1)
+        task = session["turn_task"]
+        if task is not None and task.done() and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                raise exc
+
+
+async def run_session(groq_client, history: list, call_context: dict):
+    """One STT+TTS websocket lifetime. Raises on connection loss/fatal error
+    so run_forever can decide whether and how to reconnect."""
+    session["turn_task"] = None
+    drain_queue(mic_q)
+    output_clear()
 
     print("Connecting to Deepgram Flux (STT) and Aura-2 (TTS)...")
     print("HEADPHONES REQUIRED - see the file docstring for why.\n")
@@ -383,14 +447,53 @@ async def main():
                 await asyncio.gather(
                     mic_sender(stt_ws),
                     stt_receiver(stt_ws, tts_ws, groq_client, history, call_context),
+                    turn_task_watchdog(),
                 )
             finally:
                 out_stream.stop()
                 out_stream.close()
 
 
+async def run_forever():
+    groq_client = AsyncGroq(api_key=GROQ_API_KEY)
+    history: list = []
+    call_context = {
+        "order_number": None,
+        "customer_name": None,
+        "issue": None,
+        "resolved": False,
+    }
+
+    attempt = 0
+    while True:
+        session_start = time.time()
+        try:
+            await run_session(groq_client, history, call_context)
+            return
+        except InvalidStatus as e:
+            raise RuntimeError(
+                f"Deepgram rejected the connection ({e!r}) - check DEEPGRAM_API_KEY "
+                f"and the model names in FLUX_URL/TTS_URL."
+            ) from e
+        except (ConnectionClosed, OSError, asyncio.TimeoutError) as e:
+            if time.time() - session_start > SESSION_HEALTHY_AFTER:
+                attempt = 0
+            attempt += 1
+            if attempt > MAX_RECONNECT_ATTEMPTS:
+                raise RuntimeError(
+                    f"Giving up after {MAX_RECONNECT_ATTEMPTS} reconnect attempts "
+                    f"in a row: {e!r}"
+                ) from e
+            delay = min(RECONNECT_BASE_DELAY * (2 ** (attempt - 1)), 30)
+            print(f"\n[Connection lost: {e!r}]")
+            print(f"[Reconnecting in {delay:.0f}s - attempt {attempt}/{MAX_RECONNECT_ATTEMPTS}]")
+            await asyncio.sleep(delay)
+
+
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        asyncio.run(run_forever())
     except KeyboardInterrupt:
         print("\nStopping.")
+    except (AuthenticationError, RuntimeError) as e:
+        print(f"\nExiting: {e}")
