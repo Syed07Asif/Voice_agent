@@ -44,6 +44,7 @@ from groq import (
     InternalServerError,
     RateLimitError,
 )
+from urllib.parse import quote
 
 load_dotenv()
 
@@ -56,12 +57,19 @@ LLM_MODEL = "llama-3.3-70b-versatile"
 EXTRACT_MODEL = "llama-3.1-8b-instant"
 MAX_HISTORY_MESSAGES = 12
 
+# Words worth biasing recognition toward, since generic STT sometimes mishears
+# short/common domain words against similar-sounding ones (e.g. "order" -> "Outlook"/
+# "honour"). Keep this list focused - it's a bias, not a whitelist.
+KEYTERMS = ["order", "tracking number", "package", "delivery", "shipment", "refund", "replacement"]
+KEYTERM_QS = "".join(f"&keyterm={quote(term)}" for term in KEYTERMS)
+
 FLUX_URL = (
     "wss://api.deepgram.com/v2/listen"
     "?model=flux-general-en"
     "&encoding=linear16"
     f"&sample_rate={STT_SAMPLE_RATE}"
     "&eot_threshold=0.9"
+    f"{KEYTERM_QS}"
 )
 TTS_MODEL = "aura-2-asteria-en"
 TTS_URL = (
@@ -72,8 +80,15 @@ TTS_URL = (
 SYSTEM_PROMPT_TEMPLATE = (
     "You are a logistics customer support voice agent on a phone call. Reply in "
     "plain, natural spoken English only. Keep every reply to 1-3 short sentences, "
-    "since it will be read aloud.\n\n"
-    "Follow this flow, but don't re-ask for anything you already know:\n"
+    "since it will be read aloud. Vary your wording naturally between turns rather "
+    "than sounding like a fixed script.\n\n"
+    "The customer's words come from speech-to-text and are sometimes wrong - a word "
+    "may get misheard as something unrelated (e.g. 'order' mis-heard as 'Outlook' or "
+    "'honour'). If what they said doesn't quite make sense for a logistics support "
+    "call, contains a word that seems out of place, or you're not confident you "
+    "understood correctly, say so and ask them to repeat or clarify - do not guess "
+    "at what they meant and proceed as if you were sure.\n\n"
+    "Otherwise, follow this flow, but don't re-ask for anything you already know:\n"
     "1. If you don't know the order or tracking number yet, ask for it.\n"
     "2. If you don't know what's wrong yet, ask what issue they're facing "
     "(e.g. delayed, damaged, missing, wrong address).\n"
